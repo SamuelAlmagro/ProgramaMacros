@@ -222,6 +222,27 @@ public class MacroRepository {
     }
 
     /**
+     * Elimina el archivo JSON correspondiente al nombre de macro indicado.
+     */
+    public void delete(String name) {
+        Path target = resolveMacroPath(name);
+        ensureDirectoryExists();
+
+        if (!Files.exists(target) || !Files.isRegularFile(target)) {
+            throw new MacroStorageException("No existe el archivo de macro: " + target.getFileName());
+        }
+
+        try {
+            Files.delete(target);
+        } catch (IOException e) {
+            throw new MacroStorageException(
+                    "No se pudo borrar el archivo " + target.getFileName() + ": " + e.getMessage(),
+                    e
+            );
+        }
+    }
+
+    /**
      * Convierte el nombre de macro en una ruta segura dentro de {@link #directory}.
      */
     public Path resolveMacroPath(String name) {

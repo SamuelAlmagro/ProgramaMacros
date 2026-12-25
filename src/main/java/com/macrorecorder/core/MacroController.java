@@ -6,6 +6,7 @@ import com.macrorecorder.storage.MacroRepository;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Coordina el estado global del grabador de macros ({@link State#IDLE}, {@link State#RECORDING}, {@link State#PLAYING}).
@@ -21,7 +22,7 @@ public class MacroController {
     }
 
     /**
-     * Notificaciones emitidas por el controlador hacia la capa de interfaz.
+     * Notificaciones emitidas por el controlador hacia las capas de interfaz.
      */
     public interface Listener {
         void onRecordingStarted();
@@ -35,16 +36,28 @@ public class MacroController {
         void onPlaybackRejectedEmpty();
 
         void onExitRequested();
+
+        default void onStateChanged(State newState) {
+        }
+
+        default void onMacroSaved(String name, Path path) {
+        }
+
+        default void onMacroLoaded(Macro macro) {
+        }
+
+        default void onMacroDeleted(String name) {
+        }
     }
 
     private final Recorder recorder;
     private final Player player;
     private final MacroRepository repository;
     private final Object stateLock = new Object();
+    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
 
     private State state = State.IDLE;
     private Macro lastMacro;
-    private volatile Listener listener;
 
     public MacroController(Recorder recorder, Player player) {
         this(recorder, player, null);
@@ -56,8 +69,32 @@ public class MacroController {
         this.repository = repository;
     }
 
+    /**
+     * Sustituye la lista de listeners por uno único (o la vacía si es {@code null}).
+     */
     public void setListener(Listener listener) {
-        this.listener = listener;
+        listeners.clear();
+        if (listener != null) {
+            listeners.add(listener);
+        }
+    }
+
+    /**
+     * Registra un listener adicional para recibir cambios de estado y eventos del controlador.
+     */
+    public void addListener(Listener listener) {
+        if (listener != null) {
+            listeners.addIfAbsent(listener);
+        }
+    }
+
+    /**
+     * Elimina un listener registrado previamente.
+     */
+    public void removeListener(Listener listener) {
+        if (listener != null) {
+            listeners.remove(listener);
+        }
     }
 
     /**
@@ -78,7 +115,6 @@ public class MacroController {
      * Acción de F9: inicia o detiene la grabación cuando no se está reproduciendo.
      */
     public void toggleRecording() {
-        Listener currentListener = this.listener;
         Macro recorded = null;
         boolean started = false;
 
@@ -96,12 +132,12 @@ public class MacroController {
             }
         }
 
-        if (currentListener != null) {
-            if (started) {
-                currentListener.onRecordingStarted();
-            } else {
-                currentListener.onRecordingStopped(recorded);
-            }
+        if (started) {
+            notifyStateChanged(State.RECORDING);
+            notifyRecordingStarted();
+        } else {
+            notifyStateChanged(State.IDLE);
+            notifyRecordingStopped(recorded);
         }
     }
 
@@ -109,7 +145,6 @@ public class MacroController {
      * Acción de F10: reproduce una vez la última macro grabada si el sistema está en IDLE.
      */
     public void playLastMacro() {
-        Listener currentListener = this.listener;
         Macro macroToPlay;
 
         synchronized (stateLock) {
@@ -125,15 +160,12 @@ public class MacroController {
         }
 
         if (macroToPlay == null) {
-            if (currentListener != null) {
-                currentListener.onPlaybackRejectedEmpty();
-            }
+            notifyPlaybackRejectedEmpty();
             return;
         }
 
-        if (currentListener != null) {
-            currentListener.onPlaybackStarted(macroToPlay);
-        }
+        notifyStateChanged(State.PLAYING);
+        notifyPlaybackStarted(macroToPlay);
 
         try {
             player.play(macroToPlay, completed -> onPlaybackEnded(macroToPlay, completed));
@@ -147,7 +179,6 @@ public class MacroController {
      * Acción de F12: detiene la reproducción o la grabación activa; en estado IDLE solicita salir.
      */
     public void stopOrExit() {
-        Listener currentListener = this.listener;
         State previousState;
         Macro recorded = null;
 
@@ -164,11 +195,10 @@ public class MacroController {
             // Se detiene fuera del lock para evitar deadlock con el hilo de reproducción.
             player.stop();
         } else if (previousState == State.RECORDING) {
-            if (currentListener != null) {
-                currentListener.onRecordingStopped(recorded);
-            }
-        } else if (currentListener != null) {
-            currentListener.onExitRequested();
+            notifyStateChanged(State.IDLE);
+            notifyRecordingStopped(recorded);
+        } else {
+            notifyExitRequested();
         }
     }
 
@@ -200,6 +230,29 @@ public class MacroController {
         synchronized (stateLock) {
             return lastMacro != null ? new Macro(lastMacro.getName(), lastMacro.getEvents()) : null;
         }
+    }
+
+    /**
+     * Devuelve el número de eventos capturados en la grabación actual (0 si no se está grabando).
+     */
+    public int getRecordingEventCount() {
+        synchronized (stateLock) {
+            return state == State.RECORDING ? recorder.getEventCount() : 0;
+        }
+    }
+
+    /**
+     * Calcula la duración total en milisegundos de una macro sumando sus retardos.
+     */
+    public long getMacroDurationMs(Macro macro) {
+        if (macro == null) {
+            return 0L;
+        }
+        long total = 0L;
+        for (MacroEvent event : macro.getEvents()) {
+            total += event.delayMs();
+        }
+        return total;
     }
 
     /**
@@ -242,11 +295,13 @@ public class MacroController {
         }
 
         Path savedPath = repo.save(snapshot, name, overwrite);
+        String trimmedName = name.trim();
         synchronized (stateLock) {
             if (lastMacro != null && state == State.IDLE) {
-                lastMacro.setName(name.trim());
+                lastMacro.setName(trimmedName);
             }
         }
+        notifyMacroSaved(trimmedName, savedPath);
         return savedPath;
     }
 
@@ -275,7 +330,23 @@ public class MacroController {
             }
             lastMacro = new Macro(loaded.getName(), loaded.getEvents());
         }
+        notifyMacroLoaded(loaded);
         return loaded;
+    }
+
+    /**
+     * Borra una macro guardada en disco (solo permitido en estado IDLE).
+     */
+    public void deleteMacro(String name) {
+        MacroRepository repo = requireRepository();
+        synchronized (stateLock) {
+            if (state != State.IDLE) {
+                throw new IllegalStateException("Solo puedes borrar macros cuando el programa está en IDLE.");
+            }
+        }
+
+        repo.delete(name);
+        notifyMacroDeleted(name);
     }
 
     private MacroRepository requireRepository() {
@@ -286,7 +357,6 @@ public class MacroController {
     }
 
     private void onPlaybackEnded(Macro macro, boolean completed) {
-        Listener currentListener = this.listener;
         boolean transitioned = false;
 
         synchronized (stateLock) {
@@ -296,8 +366,69 @@ public class MacroController {
             }
         }
 
-        if (transitioned && currentListener != null) {
-            currentListener.onPlaybackFinished(macro, !completed);
+        if (transitioned) {
+            notifyStateChanged(State.IDLE);
+            notifyPlaybackFinished(macro, !completed);
+        }
+    }
+
+    private void notifyStateChanged(State newState) {
+        for (Listener l : listeners) {
+            l.onStateChanged(newState);
+        }
+    }
+
+    private void notifyRecordingStarted() {
+        for (Listener l : listeners) {
+            l.onRecordingStarted();
+        }
+    }
+
+    private void notifyRecordingStopped(Macro macro) {
+        for (Listener l : listeners) {
+            l.onRecordingStopped(macro);
+        }
+    }
+
+    private void notifyPlaybackStarted(Macro macro) {
+        for (Listener l : listeners) {
+            l.onPlaybackStarted(macro);
+        }
+    }
+
+    private void notifyPlaybackFinished(Macro macro, boolean stopped) {
+        for (Listener l : listeners) {
+            l.onPlaybackFinished(macro, stopped);
+        }
+    }
+
+    private void notifyPlaybackRejectedEmpty() {
+        for (Listener l : listeners) {
+            l.onPlaybackRejectedEmpty();
+        }
+    }
+
+    private void notifyExitRequested() {
+        for (Listener l : listeners) {
+            l.onExitRequested();
+        }
+    }
+
+    private void notifyMacroSaved(String name, Path path) {
+        for (Listener l : listeners) {
+            l.onMacroSaved(name, path);
+        }
+    }
+
+    private void notifyMacroLoaded(Macro macro) {
+        for (Listener l : listeners) {
+            l.onMacroLoaded(macro);
+        }
+    }
+
+    private void notifyMacroDeleted(String name) {
+        for (Listener l : listeners) {
+            l.onMacroDeleted(name);
         }
     }
 }
