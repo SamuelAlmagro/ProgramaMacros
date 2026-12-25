@@ -8,6 +8,7 @@ import com.macrorecorder.input.InputSimulator;
 import com.macrorecorder.input.JNativeHookCapture;
 import com.macrorecorder.input.RobotSimulator;
 import com.macrorecorder.model.Macro;
+import com.macrorecorder.storage.MacroRepository;
 import com.macrorecorder.ui.ConsoleUI;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -26,7 +27,8 @@ public class App {
         InputSimulator simulator = new RobotSimulator();
         Recorder recorder = new Recorder();
         Player player = new Player(simulator);
-        MacroController controller = new MacroController(recorder, player);
+        MacroRepository repository = new MacroRepository();
+        MacroController controller = new MacroController(recorder, player, repository);
         ConsoleUI consoleUI = new ConsoleUI();
 
         controller.setListener(new MacroController.Listener() {
@@ -68,6 +70,7 @@ public class App {
         }, "macro-cleanup"));
 
         consoleUI.printBanner();
+        consoleUI.startCommandReader(controller);
 
         // Los callbacks de JNativeHook solo encolan tareas para no bloquear el hilo nativo.
         capture.start(

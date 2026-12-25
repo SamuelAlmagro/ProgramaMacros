@@ -2,6 +2,9 @@ package com.macrorecorder.core;
 
 import com.macrorecorder.model.Macro;
 import com.macrorecorder.model.MacroEvent;
+import com.macrorecorder.storage.MacroRepository;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -36,6 +39,7 @@ public class MacroController {
 
     private final Recorder recorder;
     private final Player player;
+    private final MacroRepository repository;
     private final Object stateLock = new Object();
 
     private State state = State.IDLE;
@@ -43,8 +47,13 @@ public class MacroController {
     private volatile Listener listener;
 
     public MacroController(Recorder recorder, Player player) {
+        this(recorder, player, null);
+    }
+
+    public MacroController(Recorder recorder, Player player, MacroRepository repository) {
         this.recorder = Objects.requireNonNull(recorder, "recorder must not be null");
         this.player = Objects.requireNonNull(player, "player must not be null");
+        this.repository = repository;
     }
 
     public void setListener(Listener listener) {
@@ -191,6 +200,89 @@ public class MacroController {
         synchronized (stateLock) {
             return lastMacro != null ? new Macro(lastMacro.getName(), lastMacro.getEvents()) : null;
         }
+    }
+
+    /**
+     * Devuelve la carpeta configurada para guardar macros en disco.
+     */
+    public Path getStorageDirectory() {
+        return requireRepository().getDirectory();
+    }
+
+    /**
+     * Indica si hay una macro con eventos disponible en memoria para guardar.
+     */
+    public boolean hasMacroToSave() {
+        synchronized (stateLock) {
+            return lastMacro != null && !lastMacro.getEvents().isEmpty();
+        }
+    }
+
+    /**
+     * Comprueba si ya existe un archivo guardado para el nombre indicado.
+     */
+    public boolean macroFileExists(String name) {
+        return requireRepository().exists(name);
+    }
+
+    /**
+     * Guarda la última macro grabada o cargada en disco (solo permitido en estado IDLE).
+     */
+    public Path saveLastMacro(String name, boolean overwrite) {
+        MacroRepository repo = requireRepository();
+        Macro snapshot;
+        synchronized (stateLock) {
+            if (state != State.IDLE) {
+                throw new IllegalStateException("Solo puedes guardar macros cuando el programa está en IDLE.");
+            }
+            if (lastMacro == null || lastMacro.getEvents().isEmpty()) {
+                throw new IllegalStateException("No hay ninguna macro en memoria para guardar.");
+            }
+            snapshot = new Macro(name, lastMacro.getEvents());
+        }
+
+        Path savedPath = repo.save(snapshot, name, overwrite);
+        synchronized (stateLock) {
+            if (lastMacro != null && state == State.IDLE) {
+                lastMacro.setName(name.trim());
+            }
+        }
+        return savedPath;
+    }
+
+    /**
+     * Lista los nombres de las macros guardadas en la carpeta de macros.
+     */
+    public List<String> listSavedMacros() {
+        return requireRepository().list();
+    }
+
+    /**
+     * Carga una macro desde disco y la deja como última macro activa para reproducirla con F10.
+     */
+    public Macro loadMacro(String name) {
+        MacroRepository repo = requireRepository();
+        synchronized (stateLock) {
+            if (state != State.IDLE) {
+                throw new IllegalStateException("Solo puedes cargar macros cuando el programa está en IDLE.");
+            }
+        }
+
+        Macro loaded = repo.load(name);
+        synchronized (stateLock) {
+            if (state != State.IDLE) {
+                throw new IllegalStateException("Solo puedes cargar macros cuando el programa está en IDLE.");
+            }
+            lastMacro = new Macro(loaded.getName(), loaded.getEvents());
+        }
+        return loaded;
+    }
+
+    private MacroRepository requireRepository() {
+        if (repository == null) {
+            throw new IllegalStateException("El repositorio de macros no está configurado.");
+        }
+        return repository;
     }
 
     private void onPlaybackEnded(Macro macro, boolean completed) {
