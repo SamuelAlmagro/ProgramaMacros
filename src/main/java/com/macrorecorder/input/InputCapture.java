@@ -18,7 +18,20 @@ public interface InputCapture {
     /**
      * Inicia la captura enviando cada evento al consumidor indicado y notificando si se solicita parada (F12).
      */
-    void start(Consumer<MacroEvent> eventListener, Runnable onStopRequested);
+    default void start(Consumer<MacroEvent> eventListener, Runnable onStopRequested) {
+        start(eventListener, null, null, onStopRequested);
+    }
+
+    /**
+     * Inicia la captura enviando cada evento al consumidor indicado y notificando las teclas reservadas
+     * F9 (grabar/parar), F10 (reproducir) y F12 (detener/salir).
+     */
+    void start(
+            Consumer<MacroEvent> eventListener,
+            Runnable onRecordToggle,
+            Runnable onPlayRequested,
+            Runnable onStopRequested
+    );
 
     /**
      * Detiene la captura y libera los recursos asociados.

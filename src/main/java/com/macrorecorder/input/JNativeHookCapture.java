@@ -24,25 +24,36 @@ import java.util.logging.Logger;
 public class JNativeHookCapture implements InputCapture {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicBoolean stopTriggered = new AtomicBoolean(false);
+    private final AtomicBoolean f9Down = new AtomicBoolean(false);
+    private final AtomicBoolean f10Down = new AtomicBoolean(false);
+    private final AtomicBoolean f12Down = new AtomicBoolean(false);
     private final Object timingLock = new Object();
     private final NativeListener nativeListener = new NativeListener();
 
     private volatile Consumer<MacroEvent> eventListener;
+    private volatile Runnable onRecordToggle;
+    private volatile Runnable onPlayRequested;
     private volatile Runnable onStopRequested;
     private boolean hasPreviousEvent;
     private long lastEventNanos;
 
     @Override
-    public void start(Consumer<MacroEvent> eventListener, Runnable onStopRequested) {
+    public void start(
+            Consumer<MacroEvent> eventListener,
+            Runnable onRecordToggle,
+            Runnable onPlayRequested,
+            Runnable onStopRequested
+    ) {
         Objects.requireNonNull(eventListener, "eventListener must not be null");
         if (!running.compareAndSet(false, true)) {
             throw new IllegalStateException("Input capture is already running");
         }
 
         this.eventListener = eventListener;
+        this.onRecordToggle = onRecordToggle;
+        this.onPlayRequested = onPlayRequested;
         this.onStopRequested = onStopRequested;
-        this.stopTriggered.set(false);
+        resetHotkeyStates();
         synchronized (timingLock) {
             this.hasPreviousEvent = false;
             this.lastEventNanos = 0L;
@@ -58,8 +69,8 @@ public class JNativeHookCapture implements InputCapture {
         } catch (NativeHookException e) {
             unregisterListeners();
             running.set(false);
-            this.eventListener = null;
-            this.onStopRequested = null;
+            clearCallbacks();
+            resetHotkeyStates();
             throw new IllegalStateException("Failed to register native input hook", e);
         }
     }
@@ -78,8 +89,8 @@ public class JNativeHookCapture implements InputCapture {
         } catch (NativeHookException e) {
             throw new IllegalStateException("Failed to unregister native input hook", e);
         } finally {
-            this.eventListener = null;
-            this.onStopRequested = null;
+            clearCallbacks();
+            resetHotkeyStates();
         }
     }
 
@@ -130,16 +141,65 @@ public class JNativeHookCapture implements InputCapture {
         listener.accept(new MacroEvent(type, code, x, y, delayMs));
     }
 
-    private static boolean isReservedHotkey(int keyCode) {
-        return keyCode == NativeKeyEvent.VC_F9
-                || keyCode == NativeKeyEvent.VC_F10
-                || keyCode == NativeKeyEvent.VC_F12;
+    private void clearCallbacks() {
+        this.eventListener = null;
+        this.onRecordToggle = null;
+        this.onPlayRequested = null;
+        this.onStopRequested = null;
     }
 
-    private void triggerStopIfRequested() {
-        Runnable stopCallback = this.onStopRequested;
-        if (stopCallback != null && stopTriggered.compareAndSet(false, true)) {
-            stopCallback.run();
+    private void resetHotkeyStates() {
+        f9Down.set(false);
+        f10Down.set(false);
+        f12Down.set(false);
+    }
+
+    private boolean handleHotkeyPressed(int keyCode) {
+        // Evita múltiples disparos por auto-repetición mientras se mantiene pulsada la tecla.
+        return switch (keyCode) {
+            case NativeKeyEvent.VC_F9 -> {
+                if (f9Down.compareAndSet(false, true)) {
+                    runCallback(onRecordToggle);
+                }
+                yield true;
+            }
+            case NativeKeyEvent.VC_F10 -> {
+                if (f10Down.compareAndSet(false, true)) {
+                    runCallback(onPlayRequested);
+                }
+                yield true;
+            }
+            case NativeKeyEvent.VC_F12 -> {
+                if (f12Down.compareAndSet(false, true)) {
+                    runCallback(onStopRequested);
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private boolean handleHotkeyReleased(int keyCode) {
+        return switch (keyCode) {
+            case NativeKeyEvent.VC_F9 -> {
+                f9Down.set(false);
+                yield true;
+            }
+            case NativeKeyEvent.VC_F10 -> {
+                f10Down.set(false);
+                yield true;
+            }
+            case NativeKeyEvent.VC_F12 -> {
+                f12Down.set(false);
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private static void runCallback(Runnable callback) {
+        if (callback != null) {
+            callback.run();
         }
     }
 
@@ -148,10 +208,7 @@ public class JNativeHookCapture implements InputCapture {
         @Override
         public void nativeKeyPressed(NativeKeyEvent e) {
             int keyCode = e.getKeyCode();
-            if (isReservedHotkey(keyCode)) {
-                if (keyCode == NativeKeyEvent.VC_F12) {
-                    triggerStopIfRequested();
-                }
+            if (handleHotkeyPressed(keyCode)) {
                 return;
             }
             emitEvent(EventType.KEY_DOWN, keyCode, 0, 0);
@@ -160,7 +217,7 @@ public class JNativeHookCapture implements InputCapture {
         @Override
         public void nativeKeyReleased(NativeKeyEvent e) {
             int keyCode = e.getKeyCode();
-            if (isReservedHotkey(keyCode)) {
+            if (handleHotkeyReleased(keyCode)) {
                 return;
             }
             emitEvent(EventType.KEY_UP, keyCode, 0, 0);

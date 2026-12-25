@@ -1,43 +1,91 @@
 package com.macrorecorder;
 
+import com.macrorecorder.core.MacroController;
+import com.macrorecorder.core.Player;
+import com.macrorecorder.core.Recorder;
 import com.macrorecorder.input.InputCapture;
+import com.macrorecorder.input.InputSimulator;
 import com.macrorecorder.input.JNativeHookCapture;
-import com.macrorecorder.model.MacroEvent;
-import java.util.Optional;
+import com.macrorecorder.input.RobotSimulator;
+import com.macrorecorder.model.Macro;
+import com.macrorecorder.ui.ConsoleUI;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Punto de entrada mínimo para probar la captura global de eventos por consola.
+ * Punto de entrada del grabador de macros por consola (grabación en memoria y reproducción).
  */
 public class App {
 
     public static void main(String[] args) throws InterruptedException {
-        BlockingQueue<Optional<MacroEvent>> eventQueue = new LinkedBlockingQueue<>();
+        BlockingQueue<Runnable> taskQueue = new LinkedBlockingQueue<>();
+        AtomicBoolean exitRequested = new AtomicBoolean(false);
+
         InputCapture capture = new JNativeHookCapture();
+        InputSimulator simulator = new RobotSimulator();
+        Recorder recorder = new Recorder();
+        Player player = new Player(simulator);
+        MacroController controller = new MacroController(recorder, player);
+        ConsoleUI consoleUI = new ConsoleUI();
 
-        Runtime.getRuntime().addShutdownHook(new Thread(capture::stop, "hook-cleanup"));
+        controller.setListener(new MacroController.Listener() {
+            @Override
+            public void onRecordingStarted() {
+                consoleUI.onRecordingStarted();
+            }
 
-        System.out.println("Capturando eventos de teclado y raton. Pulsa F12 para detener y salir...");
+            @Override
+            public void onRecordingStopped(Macro macro) {
+                consoleUI.onRecordingStopped(macro);
+            }
 
-        // Los callbacks solo encolan para no bloquear el hilo de despacho de JNativeHook.
+            @Override
+            public void onPlaybackStarted(Macro macro) {
+                consoleUI.onPlaybackStarted(macro);
+            }
+
+            @Override
+            public void onPlaybackFinished(Macro macro, boolean stopped) {
+                consoleUI.onPlaybackFinished(macro, stopped);
+            }
+
+            @Override
+            public void onPlaybackRejectedEmpty() {
+                consoleUI.onPlaybackRejectedEmpty();
+            }
+
+            @Override
+            public void onExitRequested() {
+                consoleUI.onExitRequested();
+                exitRequested.set(true);
+            }
+        });
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            controller.shutdown();
+            capture.stop();
+        }, "macro-cleanup"));
+
+        consoleUI.printBanner();
+
+        // Los callbacks de JNativeHook solo encolan tareas para no bloquear el hilo nativo.
         capture.start(
-                event -> eventQueue.offer(Optional.of(event)),
-                () -> eventQueue.offer(Optional.empty())
+                event -> taskQueue.offer(() -> controller.handleEvent(event)),
+                () -> taskQueue.offer(controller::toggleRecording),
+                () -> taskQueue.offer(controller::playLastMacro),
+                () -> taskQueue.offer(controller::stopOrExit)
         );
 
         try {
-            while (true) {
-                Optional<MacroEvent> next = eventQueue.take();
-                if (next.isEmpty()) {
-                    break;
-                }
-                System.out.println(next.get());
+            while (!exitRequested.get()) {
+                taskQueue.take().run();
             }
         } finally {
+            controller.shutdown();
             capture.stop();
         }
 
-        System.out.println("Captura detenida y hook liberado.");
+        consoleUI.printShutdownComplete();
     }
 }
