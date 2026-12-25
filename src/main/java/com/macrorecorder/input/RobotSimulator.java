@@ -1,6 +1,10 @@
 package com.macrorecorder.input;
 
 import com.macrorecorder.model.MacroEvent;
+import com.sun.jna.platform.win32.BaseTSD;
+import com.sun.jna.platform.win32.User32;
+import com.sun.jna.platform.win32.WinDef;
+import com.sun.jna.platform.win32.WinUser;
 import java.awt.AWTException;
 import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
@@ -10,11 +14,13 @@ import java.awt.Robot;
 import java.awt.geom.AffineTransform;
 import java.util.HashSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 
 /**
- * Implementación de {@link InputSimulator} basada en {@link Robot}.
+ * Implementación de {@link InputSimulator} que reproduce el teclado mediante {@code SendInput}
+ * de Windows (por scancode, independiente de la distribución) y el ratón mediante {@link Robot}.
  * Mantiene registro de teclas y botones pulsados para poder liberarlos al detener la reproducción.
  */
 public class RobotSimulator implements InputSimulator {
@@ -22,7 +28,7 @@ public class RobotSimulator implements InputSimulator {
     private final Robot robot;
     private final KeyMapper keyMapper;
     private final Object stateLock = new Object();
-    private final Set<Integer> pressedKeys = new HashSet<>();
+    private final Set<KeyMapper.ScanCode> pressedKeys = new HashSet<>();
     private final Set<Integer> pressedButtons = new HashSet<>();
 
     public RobotSimulator() {
@@ -59,7 +65,7 @@ public class RobotSimulator implements InputSimulator {
 
     @Override
     public void releaseAll() {
-        Set<Integer> keysToRelease;
+        Set<KeyMapper.ScanCode> keysToRelease;
         Set<Integer> buttonsToRelease;
 
         synchronized (stateLock) {
@@ -69,8 +75,8 @@ public class RobotSimulator implements InputSimulator {
             pressedButtons.clear();
         }
 
-        for (int keyCode : keysToRelease) {
-            safeKeyRelease(keyCode);
+        for (KeyMapper.ScanCode scanCode : keysToRelease) {
+            sendKeyEvent(scanCode, true);
         }
         for (int buttonMask : buttonsToRelease) {
             safeMouseRelease(buttonMask);
@@ -78,35 +84,61 @@ public class RobotSimulator implements InputSimulator {
     }
 
     private void pressKey(int nativeKeyCode) {
-        OptionalInt awtKey = keyMapper.toAwtKeyCode(nativeKeyCode);
-        if (awtKey.isEmpty()) {
+        Optional<KeyMapper.ScanCode> scanOpt = keyMapper.toWindowsScanCode(nativeKeyCode);
+        if (scanOpt.isEmpty()) {
             return;
         }
 
-        int keyCode = awtKey.getAsInt();
+        KeyMapper.ScanCode scanCode = scanOpt.get();
         synchronized (stateLock) {
-            pressedKeys.add(keyCode);
+            pressedKeys.add(scanCode);
         }
-        try {
-            robot.keyPress(keyCode);
-        } catch (IllegalArgumentException e) {
+        if (!sendKeyEvent(scanCode, false)) {
             synchronized (stateLock) {
-                pressedKeys.remove(keyCode);
+                pressedKeys.remove(scanCode);
             }
         }
     }
 
     private void releaseKey(int nativeKeyCode) {
-        OptionalInt awtKey = keyMapper.toAwtKeyCode(nativeKeyCode);
-        if (awtKey.isEmpty()) {
+        Optional<KeyMapper.ScanCode> scanOpt = keyMapper.toWindowsScanCode(nativeKeyCode);
+        if (scanOpt.isEmpty()) {
             return;
         }
 
-        int keyCode = awtKey.getAsInt();
+        KeyMapper.ScanCode scanCode = scanOpt.get();
         synchronized (stateLock) {
-            pressedKeys.remove(keyCode);
+            pressedKeys.remove(scanCode);
         }
-        safeKeyRelease(keyCode);
+        sendKeyEvent(scanCode, true);
+    }
+
+    /**
+     * Envía un evento de teclado a Windows usando {@code KEYEVENTF_SCANCODE} para que el sistema
+     * aplique la distribución activa (incluyendo ñ, teclas muertas como tilde y AltGr).
+     */
+    private static boolean sendKeyEvent(KeyMapper.ScanCode scanCode, boolean keyUp) {
+        WinUser.INPUT input = new WinUser.INPUT();
+        input.type = new WinDef.DWORD(WinUser.INPUT.INPUT_KEYBOARD);
+        input.input.setType("ki");
+        input.input.ki.wVk = new WinDef.WORD(0);
+        input.input.ki.wScan = new WinDef.WORD(scanCode.code());
+
+        int flags = WinUser.KEYBDINPUT.KEYEVENTF_SCANCODE;
+        if (scanCode.extended()) {
+            flags |= WinUser.KEYBDINPUT.KEYEVENTF_EXTENDEDKEY;
+        }
+        if (keyUp) {
+            flags |= WinUser.KEYBDINPUT.KEYEVENTF_KEYUP;
+        }
+
+        input.input.ki.dwFlags = new WinDef.DWORD(flags);
+        input.input.ki.time = new WinDef.DWORD(0);
+        input.input.ki.dwExtraInfo = new BaseTSD.ULONG_PTR(0);
+
+        WinUser.INPUT[] inputs = (WinUser.INPUT[]) input.toArray(1);
+        WinDef.DWORD sent = User32.INSTANCE.SendInput(new WinDef.DWORD(1), inputs, input.size());
+        return sent.intValue() == 1;
     }
 
     private void moveMouse(int physicalX, int physicalY) {
@@ -151,14 +183,6 @@ public class RobotSimulator implements InputSimulator {
     private void scrollMouse(int wheelAmount, int physicalX, int physicalY) {
         moveMouse(physicalX, physicalY);
         robot.mouseWheel(wheelAmount);
-    }
-
-    private void safeKeyRelease(int keyCode) {
-        try {
-            robot.keyRelease(keyCode);
-        } catch (IllegalArgumentException ignored) {
-            // Se ignora si la tecla no está soportada en la plataforma actual.
-        }
     }
 
     private void safeMouseRelease(int buttonMask) {

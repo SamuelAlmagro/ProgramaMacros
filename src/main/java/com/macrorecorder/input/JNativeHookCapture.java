@@ -10,6 +10,7 @@ import com.github.kwhat.jnativehook.mouse.NativeMouseWheelEvent;
 import com.github.kwhat.jnativehook.mouse.NativeMouseWheelListener;
 import com.macrorecorder.model.EventType;
 import com.macrorecorder.model.MacroEvent;
+import com.sun.jna.platform.win32.WinDef;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -203,24 +204,99 @@ public class JNativeHookCapture implements InputCapture {
         }
     }
 
+    /**
+     * Resuelve el Virtual-Key real de Windows usando {@code getRawCode()} y {@code keyLocation},
+     * porque {@code getKeyCode()} de JNativeHook remapea teclas OEM al layout US-QWERTY.
+     */
+    private static int resolveVirtualKey(NativeKeyEvent e) {
+        int rawCode = e.getRawCode();
+        int location = e.getKeyLocation();
+
+        if (location == NativeKeyEvent.KEY_LOCATION_RIGHT) {
+            return switch (rawCode) {
+                case 0x10 -> 0xA1; // VK_RSHIFT
+                case 0x11 -> 0xA3; // VK_RCONTROL
+                case 0x12 -> 0xA5; // VK_RMENU (AltGr)
+                case 0x5B -> 0x5C; // VK_RWIN
+                default -> rawCode;
+            };
+        }
+
+        if (location == NativeKeyEvent.KEY_LOCATION_LEFT) {
+            return switch (rawCode) {
+                case 0x10 -> 0xA0; // VK_LSHIFT
+                case 0x11 -> 0xA2; // VK_LCONTROL
+                case 0x12 -> 0xA4; // VK_LMENU
+                default -> rawCode;
+            };
+        }
+
+        return rawCode;
+    }
+
+    /**
+     * Calcula el scancode físico de Windows a partir de {@code getRawCode()} y el {@code HKL}
+     * efectivo (priorizando el layout de la ventana en primer plano si difiere del hilo de Java).
+     */
+    private static int captureScanCode(NativeKeyEvent e) {
+        int keyCode = e.getKeyCode();
+        int location = e.getKeyLocation();
+        int vk = resolveVirtualKey(e);
+
+        WinDef.HKL effectiveHkl = KeyMapper.chooseEffectiveLayout(
+                KeyMapper.getCurrentThreadKeyboardLayout(),
+                KeyMapper.getForegroundKeyboardLayout()
+        );
+
+        int scanCode;
+        if (location == NativeKeyEvent.KEY_LOCATION_NUMPAD && vk == 0x0D) {
+            // Enter del teclado numérico lleva prefijo extendido 0xE0.
+            scanCode = 0xE01C;
+        } else {
+            scanCode = KeyMapper.mapVirtualKeyToScanCode(vk, effectiveHkl);
+            if (location == NativeKeyEvent.KEY_LOCATION_NUMPAD && (scanCode & 0xFF00) == 0xE000 && vk != 0x6F) {
+                // Con Bloq Núm apagado, la navegación del numérico no es extendida (salvo '/' 0x6F).
+                scanCode = scanCode & 0x00FF;
+            }
+        }
+
+        // Respaldo si MapVirtualKeyEx devolvió 0.
+        if (scanCode == 0) {
+            scanCode = fallbackScanCodeFromKeyCode(keyCode, location);
+        }
+
+        return scanCode;
+    }
+
+    private static int fallbackScanCodeFromKeyCode(int keyCode, int location) {
+        if (location == NativeKeyEvent.KEY_LOCATION_RIGHT) {
+            return switch (keyCode) {
+                case NativeKeyEvent.VC_CONTROL -> 0xE01D;
+                case NativeKeyEvent.VC_ALT -> 0xE038;
+                case NativeKeyEvent.VC_SHIFT -> 0x0036;
+                case NativeKeyEvent.VC_META -> 0xE05C;
+                default -> keyCode;
+            };
+        }
+        return keyCode;
+    }
+
     private final class NativeListener implements NativeKeyListener, NativeMouseInputListener, NativeMouseWheelListener {
 
         @Override
         public void nativeKeyPressed(NativeKeyEvent e) {
-            int keyCode = e.getKeyCode();
-            if (handleHotkeyPressed(keyCode)) {
+            if (handleHotkeyPressed(e.getKeyCode())) {
                 return;
             }
-            emitEvent(EventType.KEY_DOWN, keyCode, 0, 0);
+            emitEvent(EventType.KEY_DOWN, captureScanCode(e), 0, 0);
         }
 
         @Override
         public void nativeKeyReleased(NativeKeyEvent e) {
-            int keyCode = e.getKeyCode();
-            if (handleHotkeyReleased(keyCode)) {
+            if (handleHotkeyReleased(e.getKeyCode())) {
                 return;
             }
-            emitEvent(EventType.KEY_UP, keyCode, 0, 0);
+            emitEvent(EventType.KEY_UP, captureScanCode(e), 0, 0);
         }
 
         @Override
