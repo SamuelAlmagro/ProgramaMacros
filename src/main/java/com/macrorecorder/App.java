@@ -10,18 +10,26 @@ import com.macrorecorder.input.RobotSimulator;
 import com.macrorecorder.model.Macro;
 import com.macrorecorder.storage.MacroRepository;
 import com.macrorecorder.ui.ConsoleUI;
+import com.macrorecorder.ui.SwingUI;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Punto de entrada del grabador de macros por consola (grabación en memoria y reproducción).
+ * Punto de entrada del grabador de macros. Conecta captura, reproducción, almacenamiento JSON,
+ * comandos de consola y la interfaz gráfica Swing con FlatLaf.
  */
 public class App {
 
     public static void main(String[] args) throws InterruptedException {
         BlockingQueue<Runnable> taskQueue = new LinkedBlockingQueue<>();
         AtomicBoolean exitRequested = new AtomicBoolean(false);
+        Runnable requestExit = () -> {
+            exitRequested.set(true);
+            // Despierta taskQueue.take() de inmediato cuando el cierre viene de la X de la ventana.
+            taskQueue.offer(() -> {
+            });
+        };
 
         InputCapture capture = new JNativeHookCapture();
         InputSimulator simulator = new RobotSimulator();
@@ -30,37 +38,34 @@ public class App {
         MacroRepository repository = new MacroRepository();
         MacroController controller = new MacroController(recorder, player, repository);
         ConsoleUI consoleUI = new ConsoleUI();
+        SwingUI swingUI = new SwingUI(controller, taskQueue::offer, requestExit);
 
-        controller.setListener(new MacroController.Listener() {
+        controller.addListener(consoleUI);
+        controller.addListener(swingUI);
+        controller.addListener(new MacroController.Listener() {
             @Override
             public void onRecordingStarted() {
-                consoleUI.onRecordingStarted();
             }
 
             @Override
             public void onRecordingStopped(Macro macro) {
-                consoleUI.onRecordingStopped(macro);
             }
 
             @Override
             public void onPlaybackStarted(Macro macro) {
-                consoleUI.onPlaybackStarted(macro);
             }
 
             @Override
             public void onPlaybackFinished(Macro macro, boolean stopped) {
-                consoleUI.onPlaybackFinished(macro, stopped);
             }
 
             @Override
             public void onPlaybackRejectedEmpty() {
-                consoleUI.onPlaybackRejectedEmpty();
             }
 
             @Override
             public void onExitRequested() {
-                consoleUI.onExitRequested();
-                exitRequested.set(true);
+                requestExit.run();
             }
         });
 
@@ -70,6 +75,7 @@ public class App {
         }, "macro-cleanup"));
 
         consoleUI.printBanner();
+        swingUI.show();
         consoleUI.startCommandReader(controller);
 
         // Los callbacks de JNativeHook solo encolan tareas para no bloquear el hilo nativo.
@@ -87,6 +93,7 @@ public class App {
         } finally {
             controller.shutdown();
             capture.stop();
+            swingUI.close();
         }
 
         consoleUI.printShutdownComplete();
